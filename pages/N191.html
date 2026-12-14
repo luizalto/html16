@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<script>
+// ========== FACEBOOK PIXEL ==========
+!function(f,b,e,v,n,t,s){
+if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+n.callMethod.apply(n,arguments):n.queue.push(arguments)};
+if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
+n.queue=[];t=b.createElement(e);t.async=!0;
+t.src=v;s=b.getElementsByTagName(e)[0];
+s.parentNode.insertBefore(t,s)
+}(window, document,'script','https://connect.facebook.net/en_US/fbevents.js');
+
+function gerarId(){
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
+  let id = ''
+  for(let i = 0; i < 13; i++) id += chars.charAt(Math.floor(Math.random() * chars.length))
+  return id
+}
+function getUserId(){
+  let id = localStorage.getItem('user_id')
+  if(!id || id.length !== 13){ id = gerarId(); localStorage.setItem('user_id', id) }
+  return id
+}
+const userId = getUserId()
+
+// ========== EVENT ID HELPER ==========
+function gerarEventId(eventName){
+  return userId + '_' + Date.now() + '_' + eventName
+}
+
+fbq('init', '1182369083930935', { external_id: userId })
+// PageView com event_id
+const pvEventId = gerarEventId('PageView')
+fbq('track', 'PageView', { external_id: userId, event_id: pvEventId })
+
+// trackCustom DESATIVADO — gerava 20+ eventos por clique sem event_id
+// determinístico (Date.now() mudava a cada disparo), poluindo o dataset
+// do pixel sem nenhum benefício de otimização (trackCustom não participa
+// do algoritmo de lance/otimização das campanhas, só PageView/ViewContent/Purchase).
+function enviarEvento(valor){ /* no-op */ }
+
+// ========== SHA256 para ct/st/country ==========
+async function sha256(str){
+  if(!str) return undefined
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str))
+  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('')
+}
+</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<base target="_blank">
+</head>
+<body>
+<script>
+(async function(){
+
+const DEBUG = false
+
+const params = new URLSearchParams(window.location.search)
+
+const ENABLE_PARIDADE = (() => {
+  const urlParam = params.get("paridade")
+  if(urlParam !== null) return urlParam === "1"
+  return true
+})()
+
+const SHEETS_URL = "https://script.google.com/macros/s/AKfycbzkbn9JA636bZfO6t1R3e68-YNAF-6fTrHRV2wAgN_r00F9sNF1pR35y7w4yZ8TEc67/exec"
+
+function timeout(promise, ms, fallback){
+  return Promise.race([promise, new Promise(res => setTimeout(() => res(fallback), ms))])
+}
+
+// =========================================================
+// PARAMS LINK + UC
+// =========================================================
+let LINK = null, UC = null
+const raw = params.get("dest")
+if(raw && raw.includes("|||")){
+  const p = raw.split("|||"); LINK = p[0]; UC = p[1]
+} else {
+  LINK = params.get("dest"); UC = params.get("uc")
+}
+if(!LINK || !UC) throw new Error("Parametros invalidos")
+
+// =========================================================
+// PLACEMENT + SOURCE
+// =========================================================
+const plRaw  = (params.get("pl")  || "").toLowerCase().trim()
+const srcRaw = (params.get("src") || "").toLowerCase().trim()
+
+function classPlacement(p){
+  if(!p || p.includes("{{")) return "PU"
+  const n = p.replace(/[_\s-]/g, "")
+  if(n.includes("profilereels"))  return "PP"
+  if(n.includes("reelsoverlay"))  return "PV"
+  if(n.includes("reels"))         return "PR"
+  if(n.includes("stories"))       return "PS"
+  if(n.includes("explorehome"))   return "PH"
+  if(n.includes("explore"))       return "PE"
+  if(n.includes("search"))        return "PQ"
+  if(n.includes("marketplace"))   return "PM"
+  if(n.includes("instream"))      return "PI"
+  if(n.includes("video"))         return "PI"
+  if(n.includes("messenger"))     return "PG"
+  if(n.includes("audience"))      return "PA"
+  if(n.includes("feed"))          return "PF"
+  return "PO"
+}
+function classSrc(s){
+  if(!s || s.includes("{{")) return "SU"
+  if(s === "ig")  return "SI"
+  if(s === "fb")  return "SF"
+  if(s === "msg") return "SM"
+  if(s === "an")  return "SA"
+  return "SU"
+}
+const placementTag = classPlacement(plRaw)
+const sourceTag    = classSrc(srcRaw)
+
+// =========================================================
+// GEOLOCALIZAÇÃO — todas as APIs em paralelo
+// =========================================================
+async function fetchAPI(url) {
+  const resp = await fetch(url, { signal: AbortSignal.timeout(1200) })
+  if (!resp.ok) throw new Error("bad response")
+  return resp.json()
+}
+
+function extrairGeo(d) {
+  // Formatos suportados:
+  // ipwho.is:      region_code, region (nome), city, ip
+  // freeipapi.com: regionCode, regionName, cityName, ipAddress
+  // ipinfo.io:     region (nome completo), city, ip  ← sem código de 2 letras
+  // ipapi.co:      region_code, region (nome), city, ip
+
+  const rcExplicito = (d.region_code || d.regionCode || "")
+    .replace(/[^A-Za-z]/g, "").toUpperCase()
+  // ipinfo.io: d.region = "São Paulo" (longo) → não usa como código
+  const rcImplicito = (d.region && d.region.replace(/[^A-Za-z]/g,"").length <= 3)
+    ? d.region.replace(/[^A-Za-z]/g, "").toUpperCase()
+    : ""
+  const rc    = rcExplicito.length === 2 ? rcExplicito : rcImplicito
+  const state = rc.length === 2 ? rc : "ZZ"
+
+  const cityRaw = (d.city || d.cityName || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z]/g, "").toUpperCase()
+  const city = cityRaw.slice(0, 6) || "ZZ"
+  const ip   = d.ip || d.ipAddress || d.query || ""
+
+  // state_full: nome completo do estado
+  // Para ipinfo.io: d.region = "São Paulo" (length > 3 → usa como nome)
+  const regionFull = d.regionName
+    || (d.region && d.region.replace(/[^a-zA-Z ]/g,"").length > 3 ? d.region : "")
+    || d.region_name || ""
+
+  return { state, city, city_full: d.city || d.cityName || "", state_full: regionFull, ip }
+}
+
+const GEO_CACHE_KEY = "geo_cache"
+const GEO_CACHE_TTL = 30 * 60 * 1000
+
+async function medirGeo() {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(GEO_CACHE_KEY))
+    if (cached && cached.expires > Date.now() && cached.data.ip) return cached.data
+  } catch {}
+
+  // Ordem por limite generosidade: ipwho.is (sem limite) → freeipapi (sem limite)
+  // → ipinfo.io (50k/mês) → ipapi.co (30k/mês, mais restritivo, último)
+  // Todas chamadas em paralelo; prioridade definida no loop abaixo
+  const [r1, r2, r3, r4, r5] = await Promise.allSettled([
+    fetchAPI("https://ipwho.is/"),
+    fetchAPI("https://freeipapi.com/api/json"),
+    fetchAPI("https://ipinfo.io/json"),
+    fetchAPI("https://ipapi.co/json/"),
+    fetchAPI("https://api64.ipify.org?format=json")   // fallback só IP
+  ])
+
+  // Percorre em ordem de prioridade: usa o primeiro que trouxer IP + cidade/estado
+  let data       = null
+  let dataIpOnly = null  // fallback: tem IP mas sem geo
+  for (const r of [r1, r2, r3, r4]) {
+    if (r.status !== "fulfilled") continue
+    const d = extrairGeo(r.value)
+    if (d.ip && (d.city_full || d.state_full)) { data = d; break }
+    if (d.ip && !dataIpOnly) dataIpOnly = d
+  }
+
+  if (!data) {
+    const ipFallback = r5.status === "fulfilled" ? (r5.value.ip || "") : ""
+    if (!dataIpOnly) {
+      data = { state: "ZZ", city: "ZZ", city_full: "", state_full: "", ip: ipFallback }
+    } else {
+      data = ipFallback ? { ...dataIpOnly, ip: ipFallback } : dataIpOnly
+    }
+  }
+
+  if (!data) data = { state: "ZZ", city: "ZZ", city_full: "", state_full: "", ip: "" }
+
+  try {
+    sessionStorage.setItem(GEO_CACHE_KEY, JSON.stringify({ data, expires: Date.now() + GEO_CACHE_TTL }))
+  } catch {}
+  return data
+}
+
+// =========================================================
+// VELOCIDADE
+// =========================================================
+function classificarVel(mbps){
+  if(mbps <= 0.5) return 1
+  if(mbps <= 1)   return 3
+  if(mbps <= 5)   return 6
+  if(mbps <= 10)  return 8
+  if(mbps <= 20)  return 10
+  return 14
+}
+async function medirVelocidade(){
+  try { return "N" + classificarVel(navigator.connection?.downlink || 5) }
+  catch { return "N6" }
+}
+
+// =========================================================
+// BATERIA
+// =========================================================
+async function medirBateria(){
+  try {
+    const bat = await navigator.getBattery()
+    const pct  = Math.round(bat.level * 10)
+    return { bateria: pct < 2 ? "BL" : "B" + pct, carregando: bat.charging ? "C1" : "C0" }
+  } catch { return { bateria: "", carregando: "" } }
+}
+
+// =========================================================
+// MOVIMENTO
+// =========================================================
+function medirMovimento(){
+  return new Promise(resolve => {
+    let det = false
+    function h(e){
+      const a = e.accelerationIncludingGravity
+      if(!a) return
+      if(Math.abs(a.x||0)+Math.abs(a.y||0)+Math.abs(a.z||0) > 15) det = true
+    }
+    if(typeof DeviceMotionEvent !== "undefined"){
+      window.addEventListener("devicemotion", h)
+      setTimeout(() => { window.removeEventListener("devicemotion", h); resolve(det?"M1":"M0") }, 120)
+    } else resolve("M0")
+  })
+}
+
+// =========================================================
+// RAM
+// =========================================================
+function medirRAM(){
+  const ram = navigator.deviceMemory || 4
+  if(ram <= 2) return "R1"
+  if(ram <= 4) return "R2"
+  if(ram <= 8) return "R3"
+  return "R4"
+}
+
+// =========================================================
+// WEBRTC
+// =========================================================
+function medirWebRTC(){
+  return new Promise(resolve => {
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [] })
+      const ips = new Set(); let enc = false
+      function encerrar(){
+        if(enc) return; enc = true; try{pc.close()}catch{}
+        let tag = "RU"
+        for(const ip of [...ips]){
+          if(/^10\./.test(ip))                           { tag="RC"; break }
+          if(/^172\.(1[6-9]|2\d|3[01])\./.test(ip))     { tag="RV"; break }
+          if(/^192\.168\./.test(ip))                       tag="RH"
+        }
+        resolve(tag)
+      }
+      pc.onicecandidate = e => {
+        if(!e||!e.candidate){ encerrar(); return }
+        const m = e.candidate.candidate.match(/(\d+\.\d+\.\d+\.\d+)/)
+        if(m) ips.add(m[1])
+      }
+      pc.createDataChannel('')
+      pc.createOffer().then(o=>pc.setLocalDescription(o)).catch(()=>resolve("RU"))
+      setTimeout(()=>encerrar(), 850)
+    } catch { resolve("RU") }
+  })
+}
+
+function getCookie(name){
+  const m = document.cookie.match(new RegExp('(^| )'+name+'=([^;]+)'))
+  return m ? m[2] : ""
+}
+
+// =========================================================
+// SINCRONO
+// =========================================================
+const tema   = window.matchMedia('(prefers-color-scheme: dark)').matches ? "D" : "L"
+const ua     = navigator.userAgent || ""
+const device = /android/i.test(ua) ? "A" : /iphone|ipad|ipod/i.test(ua) ? "I" : "O"
+const vib    = navigator.vibrate ? "V1" : "V0"
+const conexao = (() => {
+  const c = navigator.connection
+  if(!c) return "U"
+  if(c.type==="wifi") return "W"
+  if(c.type==="cellular") return "M"
+  return "U"
+})()
+
+// =========================================================
+// PARALELO (mede tudo)
+// =========================================================
+const [velTag, batObj, movimento, redeTag, geo] = await Promise.all([
+  timeout(medirVelocidade(), 200,  "N6"),
+  timeout(medirBateria(),    200,  { bateria:"", carregando:"" }),
+  timeout(medirMovimento(),  200,  "M0"),
+  timeout(medirWebRTC(),     950,  "RU"),
+  timeout(medirGeo(),       2000, { state:"ZZ", city:"ZZ", city_full:"", state_full:"", ip:"" })
+])
+const ram = medirRAM()
+
+const stateTag = geo.state
+const cityTag  = geo.city
+
+// =========================================================
+// TEMPORAIS
+// =========================================================
+let paridadeTag = null
+if(ENABLE_PARIDADE){
+  const agora = new Date()
+  paridadeTag = agora.getMinutes() % 2 === 0 ? "Par" : "Impar"
+}
+
+const agoraData  = new Date()
+const hora       = agoraData.getHours()
+const minuto     = agoraData.getMinutes()
+const segundo    = agoraData.getSeconds()
+const dia        = agoraData.getDate()
+const diaSemana  = ["Domingo","Segunda","Terca","Quarta","Quinta","Sexta","Sabado"][agoraData.getDay()]
+
+const minDezena  = Math.floor(minuto/10) % 2 === 0 ? "Par" : "Impar"
+const minUnidade = (minuto%10) % 2 === 0 ? "Par" : "Impar"
+const segMetade  = segundo <= 30 ? "Seg0030" : "Seg3160"
+const horaPar    = hora % 2 === 0 ? "Par" : "Impar"
+const diaPar     = dia  % 2 === 0 ? "Par" : "Impar"
+
+let periodo = "Noite"
+if(hora >= 6  && hora <= 11) periodo = "Manha"
+else if(hora >= 12 && hora <= 17) periodo = "Tarde"
+
+const bNum = parseInt((batObj.bateria.match(/\d+/)||[0])[0])
+const bPar = isNaN(bNum) ? null : (bNum%2===0?"Par":"Impar")
+const nNum = parseInt((velTag.match(/\d+/)||[0])[0])
+const nPar = isNaN(nNum) ? null : (nNum%2===0?"Par":"Impar")
+
+// ========== LEITURA INTELIGENTE DO _fbp (com retry) ==========
+async function getFbpWithRetry(maxTentativas = 5, intervaloMs = 100) {
+  for (let i = 0; i < maxTentativas; i++) {
+    const fbp = getCookie("_fbp");
+    if (fbp && fbp !== "") return fbp;
+    await new Promise(r => setTimeout(r, intervaloMs));
+  }
+  return "";
+}
+const fbpValue = await getFbpWithRetry(5, 100);
+const FBP = (fbpValue !== "") ? 1 : 0;
+
+// ========== fbc formatado corretamente ==========
+let fbcValue = getCookie("_fbc") || "";
+const fbclid = params.get("fbclid") || "";
+if (!fbcValue && fbclid) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  fbcValue = `fb.1.${timestamp}.${fbclid}`;
+}
+const FBC = (fbcValue !== "") ? 1 : 0;
+
+const HP_PADRAO = 20
+const hp = HP_PADRAO
+const baseUC   = UC.replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)
+const tempoTag = "T1"
+
+let horaTag
+if(hp===1){
+  horaTag = "H" + String(hora).padStart(2,"0")
+} else {
+  const bucket = Math.min(Math.floor(minuto*hp/60), hp-1)
+  horaTag = "H" + String(hora).padStart(2,"0") + "M" + bucket
+}
+
+const browserTag = /EX(?=ID)/i.test(UC) ? "EX" : /IX(?=ID)/i.test(UC) ? "IX" : "Outros"
+
+// =========================================================
+// EVENTOS META (com event_id)
+// =========================================================
+const eventosBasicos = [
+  tempoTag, velTag, batObj.bateria, batObj.carregando,
+  tema, ram, vib, device, conexao, movimento, redeTag,
+  placementTag, sourceTag,
+  stateTag, cityTag,
+  minDezena, minUnidade, segMetade, horaPar,
+  diaSemana, diaPar, periodo,
+  (bPar!==null?bPar:""), (nPar!==null?nPar:""),
+  "FBP"+FBP, "FBC"+FBC
+]
+if(ENABLE_PARIDADE && paridadeTag) eventosBasicos.push(paridadeTag)
+eventosBasicos.forEach(enviarEvento)
+enviarEvento(horaTag)
+
+// =========================================================
+// RUNTIME MAP
+// =========================================================
+const RUNTIME = {
+  T: tempoTag, N: velTag, B: batObj.bateria || "B_absent",
+  C: batObj.carregando || "C_absent", Tema: tema, RAM: ram,
+  V: vib, Device: device, Conexao: conexao, Movimento: movimento,
+  Rede: redeTag, Placement: placementTag, Source: sourceTag,
+  Browser: browserTag, Hora: horaTag, State: stateTag, City: cityTag,
+  Min_Dezena: minDezena, Min_Unidade: minUnidade, Seg_Metade: segMetade,
+  Hora_Par: horaPar, DiaSemana: diaSemana, Dia_Par: diaPar, Periodo: periodo,
+  B_Par: bPar, N_Par: nPar, FBP: FBP, FBC: FBC
+}
+if(ENABLE_PARIDADE && paridadeTag) RUNTIME.Paridade = paridadeTag
+
+const REGRAS_TOP02 = []
+const REGRAS_TOP03 = []
+const REGRAS_TOP04 = []
+const REGRAS_TOP05 = []
+const REGRAS_TOP06 = []
+
+const matchTop = (regras) => regras.some(regra =>
+  Object.entries(regra).every(([p,v]) => RUNTIME[p] === v)
+)
+const bateuTop02 = matchTop(REGRAS_TOP02)
+const bateuTop03 = matchTop(REGRAS_TOP03)
+const bateuTop04 = matchTop(REGRAS_TOP04)
+const bateuTop05 = matchTop(REGRAS_TOP05)
+const bateuTop06 = matchTop(REGRAS_TOP06)
+
+if(bateuTop02) enviarEvento("TOP02")
+if(bateuTop03) enviarEvento("TOP03")
+if(bateuTop04) enviarEvento("TOP04")
+if(bateuTop05) enviarEvento("TOP05")
+if(bateuTop06) enviarEvento("TOP06")
+
+const topTag = bateuTop06?"F6":bateuTop05?"F5":bateuTop04?"F4":bateuTop03?"F3":bateuTop02?"F2":""
+
+// =========================================================
+// MONTAGEM DO UC FINAL
+// =========================================================
+const idTag = "ID" + userId
+
+const corpoParts = [
+  baseUC,
+  tema, device, conexao, redeTag,
+  placementTag, sourceTag
+]
+
+const corpo       = corpoParts.join("").replace(/[^a-zA-Z0-9]/g, "")
+const MAX         = 48
+const espacoCorpo = MAX - idTag.length - topTag.length
+const corpoFinal  = corpo.slice(0, espacoCorpo)
+const finalUC     = corpoFinal + topTag + idTag
+
+// =========================================================
+// SHA256 dos dados geo para o ViewContent
+// =========================================================
+const normalize = (s) => (s || "").toLowerCase()
+  .normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
+
+const [ctHash, stHash, countryHash] = await Promise.all([
+  geo.city_full  ? sha256(normalize(geo.city_full))  : Promise.resolve(undefined),
+  geo.state_full ? sha256(normalize(geo.state_full)) : Promise.resolve(undefined),
+  sha256("br")
+])
+
+// =========================================================
+// VIEW CONTENT — com event_id
+// =========================================================
+// fora do try de propósito: o redirect precisa ler vcEventId (escopo de bloco)
+let vcEventId = ""
+try {
+  vcEventId = gerarEventId('ViewContent')  // ← NOVO
+  const vcData = {
+    content_ids:  [baseUC],
+    content_type: 'product',
+    value:        0,
+    currency:     'BRL',
+    external_id:  userId,
+    country:      countryHash,
+    event_id:     vcEventId
+  }
+  if(ctHash) vcData.ct = ctHash
+  if(stHash) vcData.st = stHash
+
+  fbq('track', 'ViewContent', vcData)
+} catch(e){}
+
+// =========================================================
+// DEBUG
+// =========================================================
+if(DEBUG){
+  alert(
+    "=== DEBUG UC ===\n" +
+    "stateTag:   [" + stateTag      + "] (" + geo.state_full + ")\n" +
+    "cityTag:    [" + cityTag       + "] (" + geo.city_full  + ")\n" +
+    "placement:  [" + placementTag  + "]\n" +
+    "source:     [" + sourceTag     + "]\n" +
+    "horaTag:    [" + horaTag       + "]\n" +
+    "topTag:     [" + topTag        + "]\n" +
+    "finalUC:    [" + finalUC       + "] (" + finalUC.length + " chars)\n" +
+    "userId:     [" + userId        + "]\n" +
+    "_fbp:       [" + fbpValue      + "]\n" +
+    "fbc:        [" + fbcValue      + "]\n" +  // ← NOVO
+    "ip:         [" + geo.ip        + "]\n" +
+    "ua:         [" + ua            + "]\n" +
+    "ct_hash:    [" + (ctHash||"")  + "]\n" +
+    "st_hash:    [" + (stHash||"")  + "]\n" +
+    "page_url:   [" + window.location.href + "]"  // ← NOVO
+  )
+}
+
+// =========================================================
+// GOOGLE SHEETS — REMOVIDO DAQUI
+// Quem grava a planilha agora é o tracker (Render), na hora do clique,
+// com o utm SERVIDO — a página não conhece esse valor. Os dados abaixo
+// são enviados ao tracker via parâmetros no redirect (bloco REDIRECT).
+// =========================================================
+
+
+// =========================================================
+// SCORECARD DE ALTA INTENCAO — dispara evento se score >= CORTE
+// Calibrado 14/12/2026: 410.845 cliques x 35.038 vendas
+// Cobertura: ~5% dos cliques | precisao medida: ~14% (2x a base)
+// Recalibrar semanalmente.
+// =========================================================
+var EVENTO_ALTA_INTENCAO = 'Lead';
+var CORTE_SCORE = 63;
+var VALUE_LEAD  = 0.70;
+
+var PTS_HORA = {"0": -30, "1": -34, "2": -39, "3": -58, "4": -38, "5": -30, "6": -32, "7": -28, "8": -59, "9": -39, "10": -16, "11": 26, "12": 36, "13": 19, "14": -7, "15": -10, "16": -21, "17": -20, "18": -16, "19": -17, "20": -7, "21": -12, "22": -12, "23": -26};
+var PTS_OS   = {"Android": -7, "Outro": -152, "iOS": 12};
+var PTS_TIER = {"android": -7, "iph_antigo": 14, "iph_medio": 20, "iph_topo": 23};
+var PTS_PL   = {"%7B%7Bplacement%7D%7D": 23, "?": -96, "Facebook_Instream_Video": -5, "Facebook_Mobile_Feed": -19, "Facebook_Mobile_Reels": -11, "Facebook_Stories": -3, "Instagram_Feed": 19, "Instagram_Reels": 11, "Instagram_Stories": 3, "Others": -62};
+var PTS_BASE = {"N200T151": -21, "N200T3021": -35, "N200T3049": -77, "N200T3110": -41, "N200T3371": 90, "N200T3389": -46, "N200T4170": 17, "N200T4413": -66, "N200T4632": -52, "N200T4672": -21, "N200T5558": -61, "N200T6006": -15, "N200T6154": -31, "N200T6730": 2, "N200U3294": 8, "N200U3371": 11, "N200U3507": -115, "N200U3515": -83, "N200U3756": 4, "N200U3895": -49, "N200U4276": -12, "N200U4481": -59, "N200U4609": 27, "N200U4619": 41, "N200U4624": -14, "N200U4632": -42, "N200U4635": 35, "N200U5514": -3, "N200U5592": -62, "N200U5602": 5, "N200U5620": -47, "N200U5774": 20, "N200U5788": 11, "N200U5854": -44, "N200U5882": -37, "N200U5925": 48, "N200U5973": 37, "N200U6102": -43, "N200U6154": 46, "N200U6156": -40, "N200U6200": -57, "N200U6248": 11, "N200U6262": -38, "N200U6264": -103, "N200U6297": -73, "N200U6320": -3, "N200U6332": -28, "N200U6427": -9, "N200U6436": -7, "N200U6496": -12, "N200U6543": -58, "N200U6590": -154, "N200U6592": -16, "N200U6611": -101, "N200U6658": -2, "N200U6708": -64, "N200U6730": 27, "N200U6734": 16, "N200U6842": -14, "N200U6865": 23, "N200U6868": -41};
+
+(function(){
+  try {
+    var tier = 'android';
+    var mI = ua.match(/\(iPhone(\d+),\d+/);
+    if (mI) { var g = parseInt(mI[1]); tier = g>=17 ? 'iph_topo' : g>=15 ? 'iph_medio' : 'iph_antigo'; }
+    var osKey = device === 'I' ? 'iOS' : device === 'A' ? 'Android' : 'Outro';
+    var baseKey = baseUC.replace(/RESERVA.*$/,'').replace(/[^a-zA-Z0-9]/g,'').toUpperCase();
+    var score = 0;
+    score += PTS_HORA[String(hora)] || 0;
+    score += PTS_OS[osKey] || 0;
+    score += PTS_TIER[tier] || 0;
+    score += PTS_PL[plRaw] || 0;
+    score += PTS_BASE[baseKey] || 0;
+    if (score >= CORTE_SCORE) {
+      fbq('track', EVENTO_ALTA_INTENCAO, {
+        value: VALUE_LEAD, currency: 'BRL',
+        external_id: userId,
+        event_id: gerarEventId(EVENTO_ALTA_INTENCAO)
+      });
+    }
+  } catch(e) {}
+})();
+
+// =========================================================
+// REDIRECT
+// =========================================================
+const ck = document.cookie || ""
+const fbpM = ck.match(/_fbp=([^;]+)/)
+const fbcM = ck.match(/_fbc=([^;]+)/)
+const geoJSON = JSON.stringify({
+  state   : geo.state_full || "",
+  city    : geo.city_full  || "",
+  country : "br",
+  zip     : ""
+})
+const url = `https://shopee-utm-tracker.onrender.com/?link=${encodeURIComponent(LINK)}&uc=${finalUC}`
+  + `&fbp=${encodeURIComponent(fbpM ? fbpM[1] : "")}`
+  + `&fbc=${encodeURIComponent(fbcM ? fbcM[1] : "")}`
+  + `&geo=${encodeURIComponent(geoJSON)}`
+  + `&pageurl=${encodeURIComponent(window.location.href)}`
+  + `&px=1182369083930935`
+  + `&pveid=${encodeURIComponent(typeof pvEventId !== "undefined" ? pvEventId : "")}`
+  + `&vceid=${encodeURIComponent(typeof vcEventId !== "undefined" ? vcEventId : "")}`
+setTimeout(() => { window.location.href = url }, 800)
+
+})();
+</script>
+</body>
+</html>
