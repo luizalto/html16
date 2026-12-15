@@ -548,6 +548,7 @@ var PTS_TIER = {"android": -7, "iph_antigo": 14, "iph_medio": 20, "iph_topo": 23
 var PTS_PL   = {"%7B%7Bplacement%7D%7D": 23, "?": -96, "Facebook_Instream_Video": -5, "Facebook_Mobile_Feed": -19, "Facebook_Mobile_Reels": -11, "Facebook_Stories": -3, "Instagram_Feed": 19, "Instagram_Reels": 11, "Instagram_Stories": 3, "Others": -62};
 var PTS_PROD = {"151": -21, "3021": -36, "3049": -77, "3110": -41, "3294": 8, "3371": 16, "3389": -46, "3507": -115, "3515": -83, "3756": 4, "3895": -49, "4170": 10, "4276": -12, "4413": -66, "4481": -59, "4609": 26, "4619": 40, "4624": -14, "4632": -43, "4635": 35, "4672": -21, "5514": -3, "5558": -61, "5592": -62, "5602": 5, "5620": -47, "5774": 20, "5788": 11, "5854": -44, "5882": -37, "5925": 47, "5973": 37, "6006": -15, "6102": -43, "6154": 41, "6156": -40, "6200": -57, "6248": 11, "6262": -38, "6264": -104, "6297": -73, "6320": -3, "6332": -28, "6427": -9, "6436": -7, "6496": -12, "6543": -58, "6590": -154, "6592": -16, "6611": -101, "6658": -2, "6708": -64, "6730": 25, "6734": 15, "6842": -14, "6865": 23, "6868": -41};
 
+var LEAD_SCORE = 0, LEAD_ENVIADO = 0;
 (function(){
   try {
     var tier = 'android';
@@ -562,7 +563,9 @@ var PTS_PROD = {"151": -21, "3021": -36, "3049": -77, "3110": -41, "3294": 8, "3
     score += PTS_TIER[tier] || 0;
     score += PTS_PL[plRaw] || 0;
     score += PTS_PROD[prodKey] || 0;
+    LEAD_SCORE = score;
     if (score >= CORTE_SCORE) {
+      LEAD_ENVIADO = 1;
       fbq('track', EVENTO_ALTA_INTENCAO, {
         value: VALUE_LEAD, currency: 'BRL',
         external_id: userId,
@@ -615,7 +618,10 @@ const geoJSON = JSON.stringify({
   save_data  : conn.saveData ? 1 : 0,
   // contexto do anúncio
   placement  : placementTag,
-  source     : sourceTag
+  source     : sourceTag,
+  // validacao do scorecard (cruzar com vendas no dia seguinte)
+  lead_score     : LEAD_SCORE,    // pontos calculados (0 se falhou)
+  lead_qualificado: LEAD_ENVIADO  // 1 = disparou Lead | 0 = não
 })
 const url = `https://shopee-utm-tracker.onrender.com/?link=${encodeURIComponent(LINK)}&uc=${finalUC}`
   + `&fbp=${encodeURIComponent(fbpM ? fbpM[1] : "")}`
