@@ -247,7 +247,7 @@ function medirMovimento(){
     }
     if(typeof DeviceMotionEvent !== "undefined"){
       window.addEventListener("devicemotion", h)
-      setTimeout(() => { window.removeEventListener("devicemotion", h); resolve(det?"M1":"M0") }, 120)
+      setTimeout(() => { window.removeEventListener("devicemotion", h); resolve(det?"M1":"M0") }, 400)
     } else resolve("M0")
   })
 }
@@ -319,7 +319,7 @@ const conexao = (() => {
 const [velTag, batObj, movimento, redeTag, geo] = await Promise.all([
   timeout(medirVelocidade(), 200,  "N6"),
   timeout(medirBateria(),    200,  { bateria:"", carregando:"" }),
-  timeout(medirMovimento(),  200,  "M0"),
+  timeout(medirMovimento(),  500,  "M0"),
   timeout(medirWebRTC(),     950,  "RU"),
   timeout(medirGeo(),       2000, { state:"ZZ", city:"ZZ", city_full:"", state_full:"", ip:"" })
 ])
