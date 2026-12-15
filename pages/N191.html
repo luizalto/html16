@@ -578,11 +578,44 @@ var PTS_PROD = {"151": -21, "3021": -36, "3049": -77, "3110": -41, "3294": 8, "3
 const ck = document.cookie || ""
 const fbpM = ck.match(/_fbp=([^;]+)/)
 const fbcM = ck.match(/_fbc=([^;]+)/)
+// =========================================================
+// DEVICE DATA — pacote completo salvo na coluna geo_data
+// Tudo nomeado (chave: valor) pra parsing posterior.
+// Não altera UTM nem redirect: só enriquece o que já era medido.
+// Custo extra de tempo: ZERO (as medicoes ja rodavam em paralelo).
+// =========================================================
+const conn = navigator.connection || {};
 const geoJSON = JSON.stringify({
-  state   : geo.state_full || "",
-  city    : geo.city_full  || "",
-  country : "br",
-  zip     : ""
+  // geo (como antes — compatível com o que já existia)
+  state      : geo.state_full || "",
+  city       : geo.city_full  || "",
+  country    : "br",
+  zip        : "",
+  ip         : geo.ip         || "",
+  // dispositivo
+  device     : device,                    // A/I/O
+  ua         : ua,
+  ram        : ram,                       // R1-R4
+  cpu_nucleos: navigator.hardwareConcurrency || 0,
+  tela       : (window.screen.width + "x" + window.screen.height),
+  dpr        : window.devicePixelRatio || 1,
+  idioma     : navigator.language || "",
+  fuso       : Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+  tema       : tema,                      // D/L
+  vibra      : vib,                       // V1/V0
+  // sensores / estado
+  bateria    : batObj.bateria,            // B0-B10 ou BL
+  carregando : batObj.carregando,         // C1/C0
+  movimento  : movimento,                 // M1/M0
+  rede_webrtc: redeTag,                   // RC/RV/RH/RU
+  // conexão
+  vel_tag    : velTag,                    // N1-N14
+  conexao    : conexao,                   // W/M/U
+  rtt_ms     : conn.rtt || 0,
+  save_data  : conn.saveData ? 1 : 0,
+  // contexto do anúncio
+  placement  : placementTag,
+  source     : sourceTag
 })
 const url = `https://shopee-utm-tracker.onrender.com/?link=${encodeURIComponent(LINK)}&uc=${finalUC}`
   + `&fbp=${encodeURIComponent(fbpM ? fbpM[1] : "")}`
