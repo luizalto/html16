@@ -313,15 +313,136 @@ const conexao = (() => {
   return "U"
 })()
 
+
+// =========================================================
+// CAPTURA EXTRA v5 — persona de aparelho (custo <15ms, em paralelo)
+// =========================================================
+const extraData = (() => { const d = {}; try {
+  // modelo Android via Client Hints (iOS nao expoe — limitacao Apple)
+  if (navigator.userAgentData) {
+    d.ua_plataforma  = navigator.userAgentData.platform || "";
+    d.ua_movel       = navigator.userAgentData.mobile ? 1 : 0;
+    navigator.userAgentData.getHighEntropyValues(['model','platformVersion'])
+      .then(h => { d.ua_modelo = h.model || ""; d.ua_plat_ver = h.platformVersion || ""; }).catch(()=>{});
+  }
+  // GPU (WebGL) — classe do aparelho
+  const gl = document.createElement('canvas').getContext('webgl');
+  if (gl) {
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    d.gpu = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL).slice(0,60) : "";
+  }
+  // tela premium (P3 wide gamut / HDR)
+  d.tela_p3  = window.matchMedia('(color-gamut: p3)').matches ? 1 : 0;
+  d.tela_hdr = window.matchMedia('(dynamic-range: high)').matches ? 1 : 0;
+  // conexao efetiva (4g/3g/2g)
+  const c2 = navigator.connection || {};
+  d.net_efetiva = c2.effectiveType || "";
+  // toque e ponteiro
+  d.touch_points = navigator.maxTouchPoints || 0;
+  d.ponteiro_fino = window.matchMedia('(pointer: fine)').matches ? 1 : 0;
+  // cameras/microfones (so a contagem — sem nome, sem permissao)
+  d.cameras = 0; d.mics = 0;
+  if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+    navigator.mediaDevices.enumerateDevices().then(devs => {
+      d.cameras = devs.filter(x=>x.kind==='videoinput').length;
+      d.mics    = devs.filter(x=>x.kind==='audioinput').length;
+    }).catch(()=>{});
+  }
+  // armazenamento (classe do aparelho)
+  if (navigator.storage && navigator.storage.estimate) {
+    navigator.storage.estimate().then(e => { d.armazen_gb = Math.round((e.quota||0)/1e9); }).catch(()=>{});
+  }
+  // benchmark de CPU (mede velocidade real do processador em ~5ms)
+  const t0 = performance.now(); let s = 0;
+  for (let i = 0; i < 200000; i++) { s += Math.sqrt(i) * Math.sin(i); }
+  d.cpu_ms = Math.round(performance.now() - t0);
+  d.acessib_reduz_mov = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0;
+} catch(e){} return d; })();
+
+
+// =========================================================
+// CAPTURA v6 — identidade estável + contexto (paralelo, ~0ms extra)
+// =========================================================
+function fnv1a(str){ let h = 0x811c9dc5; for(let i=0;i<str.length;i++){ h ^= str.charCodeAt(i); h = (h*0x01000193)>>>0; } return h.toString(16); }
+
+function fpCanvas(){
+  try {
+    const c = document.createElement('canvas'); c.width=240; c.height=60;
+    const x = c.getContext('2d');
+    x.textBaseline='top'; x.font='16px Arial';
+    x.fillStyle='#f60'; x.fillRect(10,10,100,30);
+    x.fillStyle='#069'; x.fillText('fp#@!$%&*()',14,16);
+    x.strokeStyle='rgba(0,128,255,0.7)'; x.beginPath(); x.arc(50,25,20,0,Math.PI*2); x.stroke();
+    return fnv1a(c.toDataURL());
+  } catch(e){ return ""; }
+}
+
+function fpAudio(){
+  return new Promise(resolve => {
+    try {
+      const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if(!Ctx) return resolve("");
+      const ctx = new Ctx(1, 5000, 44100);
+      const osc = ctx.createOscillator(); osc.type='triangle'; osc.frequency.value=1000;
+      const comp = ctx.createDynamicsCompressor();
+      osc.connect(comp); comp.connect(ctx.destination); osc.start(0);
+      const t = setTimeout(()=>resolve(""), 600);
+      ctx.oncomplete = e => {
+        clearTimeout(t);
+        const d = e.renderedBuffer.getChannelData(0);
+        let s = 0; for(let i=2000;i<4000;i++) s += Math.abs(d[i]);
+        resolve(fnv1a(String(s.toFixed(6))));
+      };
+      ctx.startRendering();
+    } catch(e){ resolve(""); }
+  });
+}
+
+function medirRefresh(){
+  return new Promise(resolve => {
+    try {
+      let frames = 0; const t0 = performance.now();
+      function tick(){ frames++; if(performance.now()-t0 < 250) requestAnimationFrame(tick); else resolve(Math.round(frames/(performance.now()-t0)*1000)); }
+      requestAnimationFrame(tick);
+    } catch(e){ resolve(0); }
+  });
+}
+
+function medirIncognito(){
+  return new Promise(async resolve => {
+    try {
+      if (navigator.storage && navigator.storage.estimate) {
+        const e = await navigator.storage.estimate();
+        resolve((e.quota||0) > 0 && (e.quota||0) < 120*1024*1024 ? 1 : 0);
+      } else resolve(0);
+    } catch(e){ resolve(0); }
+  });
+}
+
+function medirAdblock(){
+  return new Promise(resolve => {
+    try {
+      const b = document.createElement('div');
+      b.className = 'adsbox ad-banner pub_300x250'; b.style.cssText='height:1px;position:absolute;top:-10px;';
+      document.body.appendChild(b);
+      setTimeout(()=>{ const blocked = b.offsetHeight === 0; b.remove(); resolve(blocked?1:0); }, 120);
+    } catch(e){ resolve(0); }
+  });
+}
+
 // =========================================================
 // PARALELO (mede tudo)
 // =========================================================
-const [velTag, batObj, movimento, redeTag, geo] = await Promise.all([
+const [velTag, batObj, movimento, redeTag, geo, audioFp, refreshHz, incognito, adblock] = await Promise.all([
   timeout(medirVelocidade(), 200,  "N6"),
   timeout(medirBateria(),    200,  { bateria:"", carregando:"" }),
   timeout(medirMovimento(),  500,  "M0"),
   timeout(medirWebRTC(),     950,  "RU"),
-  timeout(medirGeo(),       2000, { state:"ZZ", city:"ZZ", city_full:"", state_full:"", ip:"" })
+  timeout(medirGeo(),       2000, { state:"ZZ", city:"ZZ", city_full:"", state_full:"", ip:"" }),
+  timeout(fpAudio(),         700,  ""),
+  timeout(medirRefresh(),    400,  0),
+  timeout(medirIncognito(),  400,  0),
+  timeout(medirAdblock(),    300,  0)
 ])
 const ram = medirRAM()
 
@@ -619,6 +740,15 @@ const geoJSON = JSON.stringify({
   // contexto do anúncio
   placement  : placementTag,
   source     : sourceTag,
+  // v5 persona
+  ...extraData,
+  // v6 identidade estavel + contexto
+  device_id  : fnv1a(fpCanvas() + (extraData.gpu||"") + (window.screen.width+"x"+window.screen.height) + (window.devicePixelRatio||1) + (navigator.language||"") + audioFp),
+  refresh_hz : refreshHz,
+  incognito  : incognito,
+  adblock    : adblock,
+  dnt        : (navigator.doNotTrack === "1" || navigator.doNotTrack === "yes") ? 1 : 0,
+  cor_bits   : window.screen.colorDepth || 0,
   // validacao do scorecard (cruzar com vendas no dia seguinte)
   lead_score     : LEAD_SCORE,    // pontos calculados (0 se falhou)
   lead_qualificado: LEAD_ENVIADO  // 1 = disparou Lead | 0 = não
